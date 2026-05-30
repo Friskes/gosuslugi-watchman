@@ -5,7 +5,7 @@
     REPEAT_MIN:        30,  // если слот всё ещё есть — не спамить чаще, чем раз в N мин
     KEEP_ALIVE_MIN:    4,   // период пинга /auth-provider/check-session
     REFRESH_FEEDS_MIN: 30,  // период обновления списка заявок
-    HEARTBEAT_H:       3,   // период heartbeat-сообщения в TG
+    HEARTBEAT_H:       0.9, // период heartbeat-сообщения в TG
     TG_TOKEN: "",           // ← токен твоего Telegram-бота
     TG_CHAT:  "",           // ← ID твоего чата с ботом
   };
@@ -335,8 +335,8 @@
     window.__hbTimer = setTimeout(() => {
       if (!running) return;
       const msg = captures.size
-        ? `💓 Жив. Под мониторингом ${captures.size} отд. Проверка каждые ${CFG.EVERY_MIN} мин.`
-        : `💓 Жив. Отделений в мониторинге нет.`;
+        ? `💓 Сторож жив. Под мониторингом ${captures.size} отд. Проверка каждые ${CFG.EVERY_MIN} мин.`
+        : `💓 Сторож жив. Отделений в мониторинге нет.`;
       tg(msg); L.info("💓 heartbeat → TG");
       scheduleHeartbeat();
     }, d);
