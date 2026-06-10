@@ -1,11 +1,12 @@
 (() => {
   const CFG = {
-    EVERY_MIN:         15,  // период опроса слотов (мин)
+    EVERY_MIN:         8,   // период опроса слотов (мин)
     JITTER_MIN:        5,   // случайный разброс ±N мин для антибота
-    REPEAT_MIN:        30,  // если слот всё ещё есть — не спамить чаще, чем раз в N мин
+    REPEAT_MIN:        20,  // если слот всё ещё есть — не спамить чаще, чем раз в N мин
+    REPEAT_BOOKED_MIN: 170, // если по заявке уже записался (статус ушёл из invite_to_equeue) — раз в N минут
     KEEP_ALIVE_MIN:    4,   // период пинга /auth-provider/check-session
-    REFRESH_FEEDS_MIN: 30,  // период обновления списка заявок
-    HEARTBEAT_H:       0.9, // период heartbeat-сообщения в TG
+    REFRESH_FEEDS_MIN: 20,  // период обновления списка заявок
+    HEARTBEAT_MIN:     84,  // период heartbeat-сообщения в TG, в минутах
     TG_TOKEN: "",           // ← токен твоего Telegram-бота
     TG_CHAT:  "",           // ← ID твоего чата с ботом
   };
@@ -15,6 +16,11 @@
   const BOOKING_STATE_URL = "https://www.gosuslugi.ru/api/service/booking";
   const FEEDS_URL         = "https://www.gosuslugi.ru/api/lk/v1/feeds/"
     + "?unread=false&isArchive=false&isHide=&types=ORDER,EQUEUE"
+    + "&pageSize=50&status=&startDate=&lastFeedId=&lastFeedDate=&q=";
+  // отдельный запрос только EQUEUE — основной с types=ORDER,EQUEUE на практике
+  // возвращает только ORDER, поэтому бронирования тянем второй ручкой.
+  const FEEDS_URL_EQUEUE  = "https://www.gosuslugi.ru/api/lk/v1/feeds/"
+    + "?unread=false&isArchive=false&isHide=&types=EQUEUE"
     + "&pageSize=50&status=&startDate=&lastFeedId=&lastFeedDate=&q=";
   const LS_KEY            = "__watchman_v4_captures";
   const READY_STATUS      = "invite_to_equeue";
@@ -70,9 +76,12 @@
 
   const tg = (text) => {
     if (!CFG.TG_TOKEN || !CFG.TG_CHAT) return Promise.resolve();
+    // Telegram sendMessage режет text >4096 символов и тихо отвечает 400
+    // (нам не видно из-за no-cors). Подстраховываемся.
+    const safe = text.length > 4000 ? text.slice(0, 3990) + "\n…" : text;
     return origFetch(
       `https://api.telegram.org/bot${CFG.TG_TOKEN}/sendMessage`
-        + `?chat_id=${CFG.TG_CHAT}&text=${encodeURIComponent(text)}`,
+        + `?chat_id=${CFG.TG_CHAT}&text=${encodeURIComponent(safe)}`,
       { mode: "no-cors" }
     ).then(() => L.info("→ Telegram отправлено"))
      .catch((e) => L.warn("Telegram ошибка:", e.message));
@@ -160,16 +169,76 @@
   };
 
   // ===== feeds =====
+  // Из EQUEUE-записи достаём parentOrderId. Структура в list-ответе может отличаться
+  // от detail-ответа, поэтому пробуем несколько мест.
+  const extractParentOrderId = (it) => {
+    if (it?.data?.parentOrderId) return String(it.data.parentOrderId);
+    const attrs = it?.detail?.eventAttributes;
+    if (Array.isArray(attrs)) {
+      // в detail.eventAttributes есть два name="orderId" — первый это parentOrderId,
+      // а equeueOrderId — отдельным ключом
+      const ordAttr = attrs.find((a) => a && a.name === "orderId");
+      if (ordAttr && ordAttr.value) return String(ordAttr.value);
+    }
+    if (it?.data?.snippets && Array.isArray(it.data.snippets)) {
+      const sn = it.data.snippets.find((s) => s && s.parentOrderId);
+      if (sn) return String(sn.parentOrderId);
+    }
+    return null;
+  };
+
   const fetchActiveOrders = async () => {
-    const url = FEEDS_URL + "&_=" + Math.random();
-    L.info(`→ GET /api/lk/v1/feeds/ (список заявок)`);
-    const r = await origFetch(url, { credentials: "include", headers: { "Accept": "application/json" } });
+    const url   = FEEDS_URL        + "&_=" + Math.random();
+    const urlEq = FEEDS_URL_EQUEUE + "&_=" + Math.random();
+    L.info(`→ GET /api/lk/v1/feeds/ (ORDER+EQUEUE) и /api/lk/v1/feeds/ (только EQUEUE) параллельно`);
+    const [r, rEq] = await Promise.all([
+      origFetch(url,   { credentials: "include", headers: { "Accept": "application/json" } }),
+      origFetch(urlEq, { credentials: "include", headers: { "Accept": "application/json" } }).catch((e) => { L.warn(`feeds(EQUEUE) fetch упал: ${e.message}`); return null; }),
+    ]);
     if (!r.ok) throw new Error("feeds HTTP " + r.status);
     const j = await r.json();
     const items = (j && j.items) || [];
     if (j && j.hasMore) L.warn(`feeds: hasMore=true (pageSize=50 не вместил)`);
+
+    // === бронирования: отдельным запросом, types=EQUEUE ===
+    const bookedParentIds = new Set();
+    let equeueItems = [];
+    if (rEq && rEq.ok) {
+      try {
+        const jEq = await rEq.json();
+        equeueItems = (jEq && jEq.items) || [];
+        for (const it of equeueItems) {
+          const pid = extractParentOrderId(it);
+          if (pid) bookedParentIds.add(pid);
+          else     L.warn(`EQUEUE-item без parentOrderId (extId=${it && it.extId}) — структура неожиданная, см. дамп ниже`);
+        }
+      } catch (e) { L.warn(`feeds(EQUEUE) json: ${e.message}`); }
+    } else if (rEq) {
+      L.warn(`feeds(EQUEUE): HTTP ${rEq.status}`);
+    }
+
+    // === диагностика на первом запуске — чтобы увидеть реальную структуру ===
+    if (!window.__feedsDumped) {
+      window.__feedsDumped = true;
+      console.group("%c[DEBUG] первичный дамп feeds для анализа структуры", "color:#888");
+      console.log("ORDER+EQUEUE: items.length =", items.length, "| feedType breakdown:",
+        items.reduce((acc, it) => { const k = it && it.feedType || "(нет)"; acc[k] = (acc[k] || 0) + 1; return acc; }, {}));
+      console.log("EQUEUE-only: items.length =", equeueItems.length, "| feedType breakdown:",
+        equeueItems.reduce((acc, it) => { const k = it && it.feedType || "(нет)"; acc[k] = (acc[k] || 0) + 1; return acc; }, {}));
+      if (equeueItems[0]) { console.log("EQUEUE первый item:"); console.log(equeueItems[0]); }
+      else                { console.log("EQUEUE-only: пусто. Возможно, нужен другой эндпоинт или фильтр."); }
+      console.groupEnd();
+    }
+
+    // === основной список заявок (ORDER) ===
     const active = [], allMvd = [];
     for (const it of items) {
+      // ещё одна попытка зацепить EQUEUE-записи, если они вдруг прилетели и в основном запросе
+      if (it && it.feedType === "EQUEUE") {
+        const pid = extractParentOrderId(it);
+        if (pid) bookedParentIds.add(pid);
+        continue; // не пускаем как phantom-«заявку» в allMvd
+      }
       const sub = (it.subTitle || "").toLowerCase();
       if (!SERVICE_KEYS.some((k) => sub.includes(k))) continue;
       const rec = {
@@ -184,26 +253,43 @@
       allMvd.push(rec);
       if (rec.status === READY_STATUS && rec.inviteUrl) active.push(rec);
     }
-    L.ok(`feeds: всего ${items.length}, по МВД/паспортам ${allMvd.length}, готовых к записи ${active.length}`);
-    return { active, allMvd };
+    L.ok(`feeds: всего ${items.length}, по МВД/паспортам ${allMvd.length}, готовых к записи ${active.length}, забронировано ${bookedParentIds.size}`);
+    return { active, allMvd, bookedParentIds };
   };
 
-  const applyOrders = (active, allMvd, initial) => {
+  const applyOrders = (active, allMvd, bookedParentIds, initial) => {
     const newActiveIds = new Set(active.map((o) => o.orderId));
+    const allMvdIds    = new Set(allMvd.map((o) => o.orderId));
     const oldActiveIds = new Set(Array.from(orderById.entries())
       .filter(([, v]) => v.status === READY_STATUS && v.inviteUrl).map(([id]) => id));
 
-    let removed = 0;
+    let removed = 0, bookedNow = 0, unbookedNow = 0;
     for (const [orgId, cap] of Array.from(captures.entries())) {
-      if (cap.parentOrderId && !newActiveIds.has(cap.parentOrderId)) {
-        L.warn(`снимаю отд. ${orgId}: заявка ${cap.parentOrderId} больше не активна`);
+      if (!cap.parentOrderId) continue;
+
+      const wasBooked = !!cap.booked;
+      const isBooked  = bookedParentIds.has(cap.parentOrderId);
+      cap.booked = isBooked;
+      if (!wasBooked && isBooked) {
+        bookedNow++;
+        L.ok(`🔕 отд. ${orgId}: по заявке ${cap.parentOrderId} обнаружена EQUEUE-бронь → понижаю частоту до ${CFG.REPEAT_BOOKED_MIN} мин`);
+      } else if (wasBooked && !isBooked) {
+        unbookedNow++;
+        L.ok(`🔔 отд. ${orgId}: EQUEUE-бронь по заявке ${cap.parentOrderId} пропала → возвращаю частоту ${CFG.REPEAT_MIN} мин`);
+      }
+
+      // снимаем отделение только если заявка исчезла из фидов целиком
+      if (!allMvdIds.has(cap.parentOrderId)) {
+        L.warn(`снимаю отд. ${orgId}: заявка ${cap.parentOrderId} исчезла из feeds`);
         captures.delete(orgId);
         prevHad.delete(orgId); lastNotifyAt.delete(orgId);
         removed++;
       }
     }
     if (removed) persist();
-    L.info(`валидация кэша: удалено ${removed}, осталось в мониторинге ${captures.size}`);
+    L.info(`валидация кэша: удалено ${removed}, booked +${bookedNow}/−${unbookedNow}, осталось в мониторинге ${captures.size}`);
+    // про bookedNow отдельный TG-алерт не шлём — тэг "🔕 ты уже записан" дорисуется в самом слот-уведомлении.
+    if (unbookedNow) tg(`🔔 По ${unbookedNow} заявке/-ам бронь отменена — частота вернулась к раз в ${CFG.REPEAT_MIN} мин`);
 
     orderById.clear();
     for (const o of allMvd) orderById.set(o.orderId, o);
@@ -275,10 +361,18 @@
       const had = prevHad.get(orgId) || false;
       if (slots.length) {
         const now = Date.now(), last = lastNotifyAt.get(orgId) || 0;
-        if (!had || now - last > CFG.REPEAT_MIN * 60000) {
-          const times = slots.map((s) => fmtTime(s.visitTime)).join(", ");
+        const repeatMs = cap.booked ? CFG.REPEAT_BOOKED_MIN * 60000 : CFG.REPEAT_MIN * 60000;
+        if (!had || now - last > repeatMs) {
+          const SHOW = 10;
+          const allTimes = slots.map((s) => fmtTime(s.visitTime));
+          const times = allTimes.length > SHOW
+            ? allTimes.slice(0, SHOW).join("\n") + `\n… и ещё ${allTimes.length - SHOW}шт.\n`
+            : allTimes.join("\n");
           const link  = cap.inviteUrl || `https://www.gosuslugi.ru/600101/1/booking?parentOrderId=${cap.parentOrderId}`;
-          notify(`🟢 СЛОТ! ${label} (${slots.length} шт.)`, `запись доступна на время: ${times}\n${link}`);
+          const bookedTag = cap.booked
+            ? `🔕 По этой заявке ты уже записался — следующее напоминание по этой заявке не раньше чем через ${CFG.REPEAT_BOOKED_MIN} мин.\n\n`
+            : ``;
+          notify(`🟢 СЛОТ! ${label} (доступно ${slots.length} шт.)`, `\n${bookedTag}Запись доступна на время (первые 10шт.):\n${times}\nСсылка для записи:\n${link}`);
           lastNotifyAt.set(orgId, now);
         } else {
           L.info(`${label}: слоты есть (${slots.length}), сигнал недавно был — тихо`);
@@ -323,14 +417,14 @@
     L.info(`⏰ следующий refresh /feeds/ в ${hhmm(new Date(Date.now() + d))}`);
     window.__refreshTimer = setTimeout(async () => {
       if (!running) return;
-      try { const { active, allMvd } = await fetchActiveOrders(); applyOrders(active, allMvd, false); }
+      try { const { active, allMvd, bookedParentIds } = await fetchActiveOrders(); applyOrders(active, allMvd, bookedParentIds, false); }
       catch (e) { L.warn(`refresh feeds: ${e.message}`); }
       scheduleRefresh();
     }, d);
   };
   const scheduleHeartbeat = () => {
     if (!running) return;
-    const d = CFG.HEARTBEAT_H * 3600000;
+    const d = CFG.HEARTBEAT_MIN * 60000;
     L.info(`⏰ следующий heartbeat в TG в ${hhmm(new Date(Date.now() + d))}`);
     window.__hbTimer = setTimeout(() => {
       if (!running) return;
@@ -374,10 +468,10 @@
 
     loadCache();
 
-    let active = [], allMvd = [];
+    let active = [], allMvd = [], bookedParentIds = new Set();
     try {
-      ({ active, allMvd } = await fetchActiveOrders());
-      applyOrders(active, allMvd, true);
+      ({ active, allMvd, bookedParentIds } = await fetchActiveOrders());
+      applyOrders(active, allMvd, bookedParentIds, true);
     } catch (e) {
       L.err(`fetch /feeds/ упал: ${e.message}`);
       notify("⚠️ Не удалось получить /feeds/", e.message + ". Скорее всего сессия не активна.");
@@ -416,7 +510,7 @@
     if (captures.size) {
       console.log("%cОтделения под мониторингом:", "font-weight:bold");
       console.table(Array.from(captures.entries()).map(([orgId, v]) => ({
-        orgId, address: v.address || "(адрес не пойман)", parentOrderId: v.parentOrderId || "—",
+        orgId, address: v.address || "(адрес не пойман)", parentOrderId: v.parentOrderId || "—", booked: v.booked ? "🔕" : "",
       })));
     }
 
@@ -444,7 +538,7 @@
     intro.push(``);
     intro.push(`⚙ Проверка слотов: каждые ~${CFG.EVERY_MIN} мин`);
     intro.push(`⚙ Продление сессии: каждые ${CFG.KEEP_ALIVE_MIN} мин`);
-    intro.push(`⚙ Heartbeat в TG: раз в ${CFG.HEARTBEAT_H} ч`);
+    intro.push(`⚙ Heartbeat в TG: раз в ${CFG.HEARTBEAT_MIN} мин`);
     tg(intro.join("\n"));
 
     L.info("---------------------------------------------");
